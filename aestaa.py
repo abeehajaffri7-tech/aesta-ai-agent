@@ -158,15 +158,15 @@ def generate_ai_image(prompt):
         response.raise_for_status()
         data = response.json()
 
-if not data.get("success"):
-    raise Exception(data.get("errors", "Cloudflare error"))
+        if not data.get("success"):
+            raise Exception(data.get("errors", "Cloudflare error"))
 
-image_base64 = data.get("result", {}).get("image")
+        image_base64 = data.get("result", {}).get("image")
 
-if not image_base64:
-    raise Exception("No image returned by Cloudflare")
+        if not image_base64:
+            raise Exception("No image returned by Cloudflare")
 
-return base64.b64decode(image_base64)
+        return base64.b64decode(image_base64)
 
     except Exception as e:
         st.error(f"Image generation failed: {e}")
