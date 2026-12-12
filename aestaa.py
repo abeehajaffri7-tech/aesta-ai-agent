@@ -2,6 +2,7 @@ import streamlit as st
 import requests
 import json
 import re
+import base64
 from requests.auth import HTTPBasicAuth
 from openai import OpenAI
 from html import escape
@@ -126,7 +127,50 @@ if "active_chat" not in st.session_state:
 
 if "blog_data" not in st.session_state:
     st.session_state.blog_data = None
+def generate_ai_image(prompt):
+    account_id = st.secrets["CLOUDFLARE_ACCOUNT_ID"]
+    api_token = st.secrets["CLOUDFLARE_API_TOKEN"]
 
+    model = "@cf/black-forest-labs/flux-1-schnell"
+
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/"
+        f"{account_id}/ai/run/{model}"
+    )
+
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "prompt": prompt
+    }
+
+    try:
+        response = requests.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=120
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+if not data.get("success"):
+    raise Exception(data.get("errors", "Cloudflare error"))
+
+image_base64 = data.get("result", {}).get("image")
+
+if not image_base64:
+    raise Exception("No image returned by Cloudflare")
+
+return base64.b64decode(image_base64)
+
+    except Exception as e:
+        st.error(f"Image generation failed: {e}")
+        return None
 
 def create_chat():
     chat_id = str(len(st.session_state.chats)) + "_" + str(
@@ -206,7 +250,40 @@ def get_wp_credentials():
     password = st.secrets["WP_APP_PASSWORD"].replace(" ", "")
 
     return site, HTTPBasicAuth(username, password)
+def upload_wp_image(image_bytes, filename, alt_text):
 
+    site, auth = get_wp_credentials()
+
+    response = requests.post(
+        site + "/wp-json/wp/v2/media",
+        data=image_bytes,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Type": "image/jpeg"
+        },
+        auth=auth,
+        timeout=120
+    )
+
+    response.raise_for_status()
+
+    media = response.json()
+
+    media_id = media["id"]
+
+    alt_response = requests.post(
+        site + f"/wp-json/wp/v2/media/{media_id}",
+        json={"alt_text": alt_text},
+        auth=auth,
+        timeout=40
+    )
+
+    alt_response.raise_for_status()
+
+    return {
+        "id": media_id,
+        "url": media["source_url"]
+    }
 
 def get_existing_posts():
 
@@ -603,11 +680,62 @@ with blog_tab:
                 try:
 
                     site, auth = get_wp_credentials()
+                    with st.spinner("Generating 3 blog images..."):
 
+                        featured_bytes = generate_ai_image(
+                            f"Professional luxury aesthetic clinic blog featured image about {title}, premium editorial photography, realistic, elegant composition, no text"
+                        )
+
+                        image1_bytes = generate_ai_image(
+                            f"Educational editorial image illustrating {topic}, luxury aesthetics clinic, realistic professional photography, no text"
+                        )
+
+                        image2_bytes = generate_ai_image(
+                            f"Beautiful professional skincare and aesthetics related image about {topic}, premium editorial photography, no text"
+                        )
+
+                        if not all([featured_bytes, image1_bytes, image2_bytes]):
+                            raise Exception("One or more images could not be generated.")
+
+                        featured_image = upload_wp_image(
+                            featured_bytes,
+                            "blog-featured.jpg",
+                            f"{primary_keyword} featured image"
+                        )
+
+                        image1 = upload_wp_image(
+                            image1_bytes,
+                            "blog-image-1.jpg",
+                            f"{topic} educational image"
+                        )
+
+                        image2 = upload_wp_image(
+                            image2_bytes,
+                            "- blog-image-2.jpg",
+                            f"{topic} skincare image"
+                        )
+
+                        inline_images = (
+                            f'<figure><img src="{image1["url"]}" alt="{topic} educational image"></figure>'
+                            f'<figure><img src="{image2["url"]}" alt="{topic} skincare image"></figure>'
+                        )
+
+                        paragraphs = content.split("</p>", 2)
+
+                        if len(paragraphs) >= 2:
+                            content = (
+                                paragraphs[0] + "</p>"
+                                + inline_images
+                                + paragraphs[1] + "</p>"
+                                + paragraphs[2]
+                            )
+                        else:
+                            content += inline_images
                     post_data = {
                         "title": title,
                         "content": content,
                         "status": "publish",
+                        "featured_media": featured_image["id"],
                         "meta": {
                             "_yoast_wpseo_focuskw": focus_keyphrase,
                             "_yoast_wpseo_title": seo_title,
