@@ -85,7 +85,8 @@ def create_chat():
     st.session_state.chats[chat_id] = {
         "title": "New Chat",
         "messages": [],
-        "draft_blog": None
+        "draft_blog": None,
+        "pending_photos": None
     }
     st.session_state.active_chat = chat_id
 
@@ -161,6 +162,11 @@ If they do not specify a primary keyword, infer one sensible focus keyphrase fro
 Use secondary keywords naturally. Write accurate, helpful content and avoid unsupported medical claims.
 Use valid HTML in the content field. Add a useful introduction, clear H2/H3 headings, conclusion,
 and FAQs where appropriate. Include 2-4 relevant internal links ONLY from the exact URLs below.
+For images, create 3 highly specific search queries that describe the exact treatment/procedure in this article.
+Never use broad terms like massage, spa, beauty, woman, skincare or clinic unless they are truly the article subject.
+For pigmentation, search pigmentation treatment / hyperpigmentation consultation / pigmentation laser only;
+for HydraFacial, search HydraFacial treatment / HydraFacial facial device; for microneedling, search microneedling procedure.
+Do not confuse different treatments.
 Never invent internal URLs. The SEO meta description must be no longer than 160 characters.
 
 USER'S INSTRUCTIONS:
@@ -177,7 +183,8 @@ Return ONLY valid JSON in this exact structure:
   "seo_title": "SEO title",
   "meta_description": "Meta description under 160 characters",
   "secondary_keywords": ["keyword one", "keyword two"],
-  "topic": "Short topic for photo search"
+  "topic": "Short treatment-specific topic for photo search",
+  "image_search_queries": ["specific treatment name", "specific treatment procedure", "specific treatment device or clinic procedure"]
 }}
 """
 
@@ -195,38 +202,52 @@ Return ONLY valid JSON in this exact structure:
     return json.loads(result)
 
 # ==========================================
-# REAL PHOTO SEARCH (PIXABAY)
+# REAL PHOTO SEARCH (PIXABAY) — STRICT RELEVANCE
 # ==========================================
-def find_real_photos(search_term, count=3):
-    """Search real photographer photos through Pixabay API. No AI image generation."""
+def prepare_relevant_photos(blog, count=3):
+    """Search Pixabay using treatment-specific queries and reject weak matches."""
     api_key = st.secrets.get("PIXABAY_API_KEY", "")
     if not api_key:
         return []
 
-    response = requests.get(
-        "https://pixabay.com/api/",
-        params={
-            "key": api_key,
-            "q": search_term,
-            "image_type": "photo",
-            "orientation": "horizontal",
-            "safesearch": "true",
-            "per_page": count
-        },
-        timeout=40
-    )
-    response.raise_for_status()
-    hits = response.json().get("hits", [])
-    results = []
-    for photo in hits[:count]:
-        image_url = photo.get("largeImageURL") or photo.get("webformatURL")
-        if image_url:
-            results.append({
+    queries = blog.get("image_search_queries") or [blog.get("topic") or blog.get("title", "")]
+    stop = {"treatment", "procedure", "clinic", "photo", "image", "professional", "medical", "beauty", "skin", "care", "the", "and", "for", "with"}
+    candidates = []
+    seen = set()
+    for query in queries[:5]:
+        query = str(query).strip()
+        if not query:
+            continue
+        response = requests.get(
+            "https://pixabay.com/api/",
+            params={
+                "key": api_key, "q": query, "image_type": "photo",
+                "orientation": "horizontal", "safesearch": "true", "per_page": 20
+            },
+            timeout=40
+        )
+        response.raise_for_status()
+        query_terms = {w.lower() for w in re.findall(r"[a-zA-Z]{4,}", query) if w.lower() not in stop}
+        for photo in response.json().get("hits", []):
+            image_url = photo.get("largeImageURL") or photo.get("webformatURL")
+            if not image_url or image_url in seen:
+                continue
+            tags = {w.lower() for w in re.findall(r"[a-zA-Z]{4,}", photo.get("tags", ""))}
+            matched = query_terms & tags
+            # Require a meaningful tag match; never fall back to unrelated generic photos.
+            if not matched:
+                continue
+            seen.add(image_url)
+            candidates.append({
                 "url": image_url,
                 "photographer": photo.get("user", "Pixabay contributor"),
-                "page": photo.get("pageURL", "")
+                "page": photo.get("pageURL", ""),
+                "tags": photo.get("tags", ""),
+                "matched_terms": sorted(matched)
             })
-    return results
+            if len(candidates) >= count:
+                return candidates
+    return candidates
 
 
 def download_and_upload_photo(photo, filename, alt_text):
@@ -236,9 +257,9 @@ def download_and_upload_photo(photo, filename, alt_text):
     return uploaded
 
 # ==========================================
-# PUBLISH BLOG
+# PUBLISH BLOG — ONLY USER-APPROVED PHOTOS
 # ==========================================
-def publish_blog(blog):
+def publish_blog(blog, photos):
     site, auth = get_wp_credentials()
     title = blog["title"]
     content = blog["content"]
@@ -248,24 +269,15 @@ def publish_blog(blog):
     meta_description = blog["meta_description"][:160]
 
     featured_media_id = None
-    photo_note = ""
-    photos = find_real_photos(topic, 3)
-
+    photo_note = "No relevant photos were approved; the post will publish without images."
     if photos:
         uploaded_photos = []
-        for index, photo in enumerate(photos):
-            alt_text = f"{topic} - real editorial photograph"
-            uploaded_photos.append(
-                download_and_upload_photo(
-                    photo,
-                    f"aesta-blog-{index + 1}.jpg",
-                    alt_text
-                )
-            )
-
+        for index, photo in enumerate(photos[:3]):
+            alt_text = f"{topic} - {', '.join(photo.get('matched_terms', []))} treatment photograph"
+            uploaded_photos.append(download_and_upload_photo(photo, f"aesta-blog-{index + 1}.jpg", alt_text))
         featured_media_id = uploaded_photos[0]["id"]
         inline_html = "".join(
-            f'<figure><img src="{item["url"]}" alt="{escape(topic)} - editorial photograph" loading="lazy"></figure>'
+            f'<figure><img src="{item["url"]}" alt="{escape(topic)} - treatment photograph" loading="lazy"></figure>'
             for item in uploaded_photos[1:]
         )
         paragraphs = content.split("</p>", 2)
@@ -273,19 +285,15 @@ def publish_blog(blog):
             content = paragraphs[0] + "</p>" + inline_html + paragraphs[1] + "</p>" + paragraphs[2]
         else:
             content += inline_html
-        photo_note = "Real photographer photos from Pixabay were added to the post."
         credits = "".join(
             f'<p class="aesta-photo-credit">Photo: <a href="{escape(photo["page"], quote=True)}" target="_blank" rel="noopener">Pixabay / {escape(photo["photographer"])}</a></p>'
-            for photo in photos
+            for photo in photos[:len(uploaded_photos)]
         )
         content += credits
-    else:
-        photo_note = "No Pixabay photos were added. Check that PIXABAY_API_KEY is saved in Streamlit Secrets."
+        photo_note = f"{len(uploaded_photos)} user-approved relevant Pixabay photo(s) added."
 
     post_data = {
-        "title": title,
-        "content": content,
-        "status": "publish",
+        "title": title, "content": content, "status": "publish",
         "meta": {
             "_yoast_wpseo_focuskw": focus_keyphrase,
             "_yoast_wpseo_title": seo_title,
@@ -294,13 +302,7 @@ def publish_blog(blog):
     }
     if featured_media_id:
         post_data["featured_media"] = featured_media_id
-
-    response = requests.post(
-        site + "/wp-json/wp/v2/posts",
-        auth=auth,
-        json=post_data,
-        timeout=60
-    )
+    response = requests.post(site + "/wp-json/wp/v2/posts", auth=auth, json=post_data, timeout=60)
     response.raise_for_status()
     if response.status_code not in (200, 201):
         raise Exception(f"WordPress returned status {response.status_code}: {response.text[:1000]}")
@@ -398,6 +400,53 @@ if current_chat.get("draft_blog"):
         st.caption(f"SEO title: {draft['seo_title']}")
         st.caption(f"Meta description: {draft['meta_description']}")
 
+# Preview photos and require explicit approval before WordPress publishing.
+if current_chat.get("pending_photos") is not None and current_chat.get("draft_blog"):
+    pending = current_chat.get("pending_photos", [])
+    if pending:
+        preview_cols = st.columns(min(3, len(pending)))
+        for idx, photo in enumerate(pending):
+            with preview_cols[idx]:
+                st.image(photo["url"], use_container_width=True)
+                st.caption(f"Tags: {photo.get('tags', 'N/A')}")
+                st.caption(f"Matched: {', '.join(photo.get('matched_terms', []))}")
+        if st.button("✅ Approve these images & publish blog", type="primary"):
+            try:
+                with st.spinner("Uploading approved photos and publishing to WordPress..."):
+                    published, photo_note = publish_blog(current_chat["draft_blog"], pending)
+                st.success("Your blog has been published successfully!")
+                st.markdown(f"[View published blog]({published.get('link', '')})")
+                st.info(photo_note)
+                current_chat["messages"].append({"role": "assistant", "content": f"🎉 Your blog has been published!\n\n[View published blog]({published.get('link', '')})\n\n{photo_note}"})
+                current_chat["draft_blog"] = None
+                current_chat["pending_photos"] = None
+                st.rerun()
+            except Exception as e:
+                st.error(f"Publishing failed: {e}")
+        if st.button("❌ Reject these photos (keep draft)"):
+            current_chat["pending_photos"] = None
+            st.warning("Photos rejected. Your blog draft is safe. Say 'Publish it' again after changing the image search terms.")
+            st.rerun()
+    else:
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("Publish blog without images"):
+                try:
+                    with st.spinner("Publishing blog without images..."):
+                        published, photo_note = publish_blog(current_chat["draft_blog"], [])
+                    st.success("Your blog has been published successfully!")
+                    st.markdown(f"[View published blog]({published.get('link', '')})")
+                    current_chat["messages"].append({"role": "assistant", "content": f"🎉 Your blog has been published without images.\n\n[View published blog]({published.get('link', '')})"})
+                    current_chat["draft_blog"] = None
+                    current_chat["pending_photos"] = None
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Publishing failed: {e}")
+        with col2:
+            if st.button("Keep draft — don't publish"):
+                current_chat["pending_photos"] = None
+                st.rerun()
+
 user_input = st.chat_input("Message Aesta AI — write, edit or publish...")
 
 if user_input:
@@ -415,14 +464,13 @@ if user_input:
                     answer = "I don't have a blog draft in this chat yet. Tell me the topic and ask me to write the blog first."
                     st.markdown(answer)
                 else:
-                    with st.spinner("Publishing your blog to WordPress..."):
-                        published, photo_note = publish_blog(current_chat["draft_blog"])
-                    answer = (
-                        "🎉 **Your blog has been published successfully!**\n\n"
-                        f"**[View published blog]({published.get('link', '')})**\n\n"
-                        f"{photo_note}"
-                    )
-                    current_chat["draft_blog"] = None
+                    with st.spinner("Finding treatment-specific photos for your review..."):
+                        current_chat["pending_photos"] = prepare_relevant_photos(current_chat["draft_blog"], 3)
+                    photos = current_chat["pending_photos"]
+                    if photos:
+                        answer = "🖼️ **I found these possible treatment-related photos. Review them below; I will not publish until you approve.**"
+                    else:
+                        answer = "⚠️ **I couldn't find photos with a clear treatment-specific match.** I won't insert random images. You can publish the article without photos, or edit the image search terms in the draft."
                     st.markdown(answer)
 
             elif is_blog_request(user_input):
@@ -437,6 +485,7 @@ if user_input:
                         raise ValueError("The generated blog is missing one or more required SEO fields.")
                     blog.setdefault("secondary_keywords", [])
                     blog.setdefault("topic", blog["title"])
+                    blog.setdefault("image_search_queries", [blog.get("topic", blog["title"])])
                     current_chat["draft_blog"] = blog
 
                 answer = (
