@@ -202,40 +202,75 @@ Return ONLY valid JSON in this exact structure:
     return json.loads(result)
 
 # ==========================================
-# REAL PHOTO SEARCH (PIXABAY) — STRICT RELEVANCE
+# REAL PHOTO SEARCH (PIXABAY) — CONSERVATIVE TREATMENT MATCHING
 # ==========================================
+def _normalise_words(value):
+    return set(re.findall(r"[a-z0-9]+", str(value or "").lower()))
+
+
+def _treatment_profile(blog):
+    """Return strict treatment anchors. Unknown topics deliberately get no stock photos."""
+    text = " ".join([
+        str(blog.get("title", "")),
+        str(blog.get("topic", "")),
+        str(blog.get("focus_keyphrase", "")),
+        " ".join(blog.get("secondary_keywords", []) or []),
+        " ".join(blog.get("image_search_queries", []) or [])
+    ]).lower()
+
+    profiles = [
+        (("hyperpigmentation", "pigmentation", "melasma", "dark spots", "age spots"),
+         ["hyperpigmentation", "pigmentation", "melasma", "dark spots", "age spots"]),
+        (("hydrafacial", "hydra facial"), ["hydrafacial", "hydra facial"]),
+        (("microneedling", "micro needling", "dermapen", "derma pen"),
+         ["microneedling", "micro needling", "dermapen", "derma pen"]),
+        (("chemical peel", "glycolic peel", "salicylic peel"),
+         ["chemical peel", "glycolic peel", "salicylic peel"]),
+        (("laser hair removal",), ["laser hair removal", "hair removal laser"]),
+        (("botox", "botulinum toxin"), ["botox", "botulinum toxin"]),
+        (("dermal filler", "lip filler", "lip fillers", "hyaluronic acid filler"),
+         ["dermal filler", "lip filler", "hyaluronic acid filler"]),
+        (("microdermabrasion",), ["microdermabrasion"]),
+        (("acne scar", "acne scars"), ["acne scar", "acne scars"]),
+        (("skin tightening",), ["skin tightening"]),
+    ]
+    for triggers, anchors in profiles:
+        if any(trigger in text for trigger in triggers):
+            return anchors
+    return []
+
+
 def prepare_relevant_photos(blog, count=3):
-    """Search Pixabay using treatment-specific queries and reject weak matches."""
+    """Only return images whose Pixabay tags explicitly name the exact treatment."""
     api_key = st.secrets.get("PIXABAY_API_KEY", "")
     if not api_key:
         return []
 
-    queries = blog.get("image_search_queries") or [blog.get("topic") or blog.get("title", "")]
-    stop = {"treatment", "procedure", "clinic", "photo", "image", "professional", "medical", "beauty", "skin", "care", "the", "and", "for", "with"}
+    anchors = _treatment_profile(blog)
+    if not anchors:
+        return []  # Never substitute generic beauty/skin/massage imagery.
+
     candidates = []
     seen = set()
-    for query in queries[:5]:
-        query = str(query).strip()
-        if not query:
-            continue
+    # Search only exact treatment phrases. Do not use broad words such as skin or beauty.
+    for query in anchors[:5]:
         response = requests.get(
             "https://pixabay.com/api/",
             params={
                 "key": api_key, "q": query, "image_type": "photo",
-                "orientation": "horizontal", "safesearch": "true", "per_page": 20
+                "orientation": "horizontal", "safesearch": "true", "per_page": 50
             },
             timeout=40
         )
         response.raise_for_status()
-        query_terms = {w.lower() for w in re.findall(r"[a-zA-Z]{4,}", query) if w.lower() not in stop}
         for photo in response.json().get("hits", []):
             image_url = photo.get("largeImageURL") or photo.get("webformatURL")
             if not image_url or image_url in seen:
                 continue
-            tags = {w.lower() for w in re.findall(r"[a-zA-Z]{4,}", photo.get("tags", ""))}
-            matched = query_terms & tags
-            # Require a meaningful tag match; never fall back to unrelated generic photos.
-            if not matched:
+            raw_tags = str(photo.get("tags", "")).lower()
+            # Require the full distinctive treatment phrase in the provider's tags.
+            matched_anchor = next((a for a in anchors if a in raw_tags), None)
+            if not matched_anchor:
                 continue
             seen.add(image_url)
             candidates.append({
@@ -243,7 +278,7 @@ def prepare_relevant_photos(blog, count=3):
                 "photographer": photo.get("user", "Pixabay contributor"),
                 "page": photo.get("pageURL", ""),
                 "tags": photo.get("tags", ""),
-                "matched_terms": sorted(matched)
+                "matched_terms": [matched_anchor]
             })
             if len(candidates) >= count:
                 return candidates
@@ -464,13 +499,13 @@ if user_input:
                     answer = "I don't have a blog draft in this chat yet. Tell me the topic and ask me to write the blog first."
                     st.markdown(answer)
                 else:
-                    with st.spinner("Finding treatment-specific photos for your review..."):
+                    with st.spinner("Searching for photos explicitly tagged with this exact treatment..."):
                         current_chat["pending_photos"] = prepare_relevant_photos(current_chat["draft_blog"], 3)
                     photos = current_chat["pending_photos"]
                     if photos:
-                        answer = "🖼️ **I found these possible treatment-related photos. Review them below; I will not publish until you approve.**"
+                        answer = "🖼️ **I found photos whose tags explicitly name this treatment. Please visually check each photo; I will not publish until you approve.**"
                     else:
-                        answer = "⚠️ **I couldn't find photos with a clear treatment-specific match.** I won't insert random images. You can publish the article without photos, or edit the image search terms in the draft."
+                        answer = "⚠️ **I couldn't find photos explicitly tagged with this exact treatment.** I won't insert random images. The safest option is to publish without photos rather than use unrelated imagery."
                     st.markdown(answer)
 
             elif is_blog_request(user_input):
