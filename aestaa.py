@@ -195,31 +195,36 @@ Return ONLY valid JSON in this exact structure:
     return json.loads(result)
 
 # ==========================================
-# REAL PHOTO SEARCH (PEXELS)
+# REAL PHOTO SEARCH (PIXABAY)
 # ==========================================
 def find_real_photos(search_term, count=3):
-    """Search real photographer images through Pexels API. No AI image generation."""
-    api_key = st.secrets.get("PEXELS_API_KEY", "")
+    """Search real photographer photos through Pixabay API. No AI image generation."""
+    api_key = st.secrets.get("PIXABAY_API_KEY", "")
     if not api_key:
         return []
 
     response = requests.get(
-        "https://api.pexels.com/v1/search",
-        headers={"Authorization": api_key},
-        params={"query": search_term, "per_page": count, "orientation": "landscape"},
+        "https://pixabay.com/api/",
+        params={
+            "key": api_key,
+            "q": search_term,
+            "image_type": "photo",
+            "orientation": "horizontal",
+            "safesearch": "true",
+            "per_page": count
+        },
         timeout=40
     )
     response.raise_for_status()
-    photos = response.json().get("photos", [])
+    hits = response.json().get("hits", [])
     results = []
-    for photo in photos[:count]:
-        src = photo.get("src", {})
-        image_url = src.get("large") or src.get("medium") or src.get("original")
+    for photo in hits[:count]:
+        image_url = photo.get("largeImageURL") or photo.get("webformatURL")
         if image_url:
             results.append({
                 "url": image_url,
-                "photographer": photo.get("photographer", "Pexels photographer"),
-                "page": photo.get("url", "")
+                "photographer": photo.get("user", "Pixabay contributor"),
+                "page": photo.get("pageURL", "")
             })
     return results
 
@@ -268,9 +273,14 @@ def publish_blog(blog):
             content = paragraphs[0] + "</p>" + inline_html + paragraphs[1] + "</p>" + paragraphs[2]
         else:
             content += inline_html
-        photo_note = "Real photographer photos from Pexels were added to the post."
+        photo_note = "Real photographer photos from Pixabay were added to the post."
+        credits = "".join(
+            f'<p class="aesta-photo-credit">Photo: <a href="{escape(photo["page"], quote=True)}" target="_blank" rel="noopener">Pixabay / {escape(photo["photographer"])}</a></p>'
+            for photo in photos
+        )
+        content += credits
     else:
-        photo_note = "No Pexels photos were added. Add PEXELS_API_KEY in Streamlit Secrets to enable real-photo search."
+        photo_note = "No Pixabay photos were added. Check that PIXABAY_API_KEY is saved in Streamlit Secrets."
 
     post_data = {
         "title": title,
